@@ -8,7 +8,7 @@ from torch import nn
 
 def _logn(n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     """Compute :math:`\\log(n)` safely, avoiding fp16 overflow for large ``n``."""
-    return torch.tensor(math.log(max(n, 1)), device=device, dtype=dtype)
+    return torch.full((), math.log(max(n, 1)), device=device, dtype=dtype)
 
 
 class SSMax(nn.Module):

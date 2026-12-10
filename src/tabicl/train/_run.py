@@ -226,6 +226,7 @@ class Trainer:
             "icl_num_blocks": self.config.icl_num_blocks,
             "icl_nhead": self.config.icl_nhead,
             "icl_ssmax": self.config.ssmax_type if self.config.icl_ssmax else False,
+            "icl_attention_variant": self.config.icl_attention_variant,
             "ff_factor": self.config.ff_factor,
             "dropout": self.config.dropout,
             "activation": self.config.activation,
@@ -460,6 +461,13 @@ class Trainer:
         # Load model state
         if "state_dict" not in checkpoint:
             raise ValueError("Checkpoint does not contain model state")
+
+        saved_variant = checkpoint.get("config", {}).get("icl_attention_variant", "real")
+        if not self.config.only_load_model and saved_variant != self.model_config["icl_attention_variant"]:
+            raise ValueError(
+                f"Checkpoint uses icl_attention_variant={saved_variant!r}; resume with the same "
+                "--icl_attention_variant, or explicitly use --only_load_model True to transfer weights"
+            )
 
         self.raw_model.load_state_dict(checkpoint["state_dict"])
 

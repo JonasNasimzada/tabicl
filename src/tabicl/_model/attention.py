@@ -1,5 +1,6 @@
 from __future__ import annotations
 from contextlib import contextmanager
+from importlib.util import find_spec
 from typing import Optional, Tuple, Union
 
 import torch
@@ -8,6 +9,9 @@ from torch.nn import functional as F
 
 from .rope import RotaryEmbedding
 from .kv_cache import KVCacheEntry
+from .._attention_variants import ATTENTION_VARIANTS
+
+HAS_TRITON = find_spec("triton") is not None
 
 try:
     from flash_attn_interface import flash_attn_varlen_func as flash_attn3
@@ -46,6 +50,19 @@ def set_flash_attn3_enabled(enabled: bool):
     _use_flash_attn3 = enabled
 
 
+def _dual_execution_dtype(q: Tensor) -> torch.dtype:
+    # SSMax can promote the projected query to float32 during AMP.
+    if q.dtype == torch.float32:
+        if hasattr(torch, "get_autocast_dtype"):
+            if torch.is_autocast_enabled(q.device.type):
+                return torch.get_autocast_dtype(q.device.type)
+        elif q.is_cuda and torch.is_autocast_enabled():  # PyTorch 2.2
+            return torch.get_autocast_gpu_dtype()
+        elif q.device.type == "cpu" and torch.is_autocast_cpu_enabled():
+            return torch.get_autocast_cpu_dtype()
+    return q.dtype
+
+
 def sdpa_with_flattened_batch(
     q: Tensor,
     k: Tensor,
@@ -53,6 +70,7 @@ def sdpa_with_flattened_batch(
     attn_mask: Optional[Tensor] = None,
     dropout_p: float = 0.0,
     ssmax_layer: Optional[nn.Module] = None,
+    attention_variant: str = "real",
 ) -> Tensor:
     """Applies scaled dot-product attention with flattened batch dimensions.
 
@@ -87,6 +105,12 @@ def sdpa_with_flattened_batch(
         If provided, applies scalable softmax (SSMax) scaling to queries before
         attention computation.
 
+    attention_variant : str, default="real"
+        Attention algebra after SSMax. Dual splits each projected head in half
+        and retains the original full-head scale and output width. The dual_fa3
+        and dual_fa4 variants select the corresponding FlashAttention implementation.
+        Experimental dual_retrieval and dual_int8_* presets alter connectivity or numerics.
+
     Returns
     -------
     Tensor
@@ -94,6 +118,10 @@ def sdpa_with_flattened_batch(
         original batch dimensions of the input.
     """
 
+    if attention_variant not in ATTENTION_VARIANTS:
+        raise ValueError(f"Unknown attention variant: {attention_variant!r}")
+    if attention_variant not in ("real", "dual") and (attn_mask is not None or dropout_p != 0.0):
+        raise ValueError(f"{attention_variant} does not support custom/padding masks or nonzero dropout")
     q_shape = q.shape
     q = q.reshape(-1, *q.shape[-3:])
     k = k.reshape(-1, *k.shape[-3:])
@@ -104,6 +132,57 @@ def sdpa_with_flattened_batch(
     if ssmax_layer is not None:
         src_len = k.size(-2)
         q = ssmax_layer(q, src_len)
+
+    if attention_variant != "real":
+        # Preserve the packed projections and QASSMax on the original head.
+        # Dual components share its scale rather than adopting the half-width
+        # default. K/V have already been restricted to the training context.
+        if q.size(-1) % 2:
+            raise ValueError("dual attention requires an even head dimension")
+        execution_dtype = _dual_execution_dtype(q)
+        q, k, v = (tensor.to(execution_dtype) for tensor in (q, k, v))
+        scale = q.size(-1) ** -0.5
+        if attention_variant in ("dual_fa3", "dual_fa4"):
+            from .dual_flash import dual_flash_attention
+
+            version = 3 if attention_variant == "dual_fa3" else 4
+            return dual_flash_attention(q, k, v, scale=scale, version=version).reshape(q_shape)
+        try:
+            from complex_attention import dual_attention
+        except ImportError as error:
+            raise ImportError(
+                "Dual ICL attention requires the ComplexAttention package on PYTHONPATH"
+            ) from error
+        fused = (
+            q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and q.size(-1) // 2 <= 128
+            and attn_mask is None
+            and dropout_p == 0.0
+            and torch.cuda.get_device_capability(q.device)[0] >= 8
+            and HAS_TRITON
+        )
+        pairs = (q.chunk(2, dim=-1), k.chunk(2, dim=-1), v.chunk(2, dim=-1))
+        backend = "flex" if fused else "torch"
+        if attention_variant == "dual":
+            components, _ = dual_attention(
+                *pairs, attn_mask=attn_mask, dropout_p=dropout_p, scale=scale, backend=backend,
+            )
+        elif attention_variant == "dual_retrieval":
+            from complex_attention._dual_retrieval import experimental_retrieval_attention
+
+            components = experimental_retrieval_attention(
+                *pairs[0], *pairs[1], *pairs[2], scale=scale, input_precision="tf32x3",
+            )
+        else:
+            from complex_attention.experimental import experimental_quantized_attention
+
+            components = experimental_quantized_attention(
+                *pairs[0], *pairs[1], *pairs[2], scale=scale, backend=backend, input_precision="tf32x3",
+                quantize_kv=attention_variant == "dual_int8_kv",
+                quantize_tangent=attention_variant == "dual_int8_tangent",
+            )
+        return torch.cat(components, dim=-1).reshape(q_shape)
 
     # FlashAttn3 doesn't support dropout and custom attention mask
     if HAS_FLASH_ATTN3 and _use_flash_attn3 and q.is_cuda and attn_mask is None and dropout_p == 0.0:
@@ -147,6 +226,7 @@ def multi_head_attention_forward(
     rope: Optional[RotaryEmbedding] = None,
     ssmax_layer: Optional[nn.Module] = None,
     need_kv: bool = False,
+    attention_variant: str = "real",
 ) -> Union[Tensor, Tuple[Tensor, Tensor, Tensor]]:
     """Multi-head attention with support for rotary position embeddings.
 
@@ -215,6 +295,9 @@ def multi_head_attention_forward(
         If True and ``cached_kv`` is None, also returns the computed K and V
         projections along with the attention output. Useful for caching K/V for
         subsequent calls.
+
+    attention_variant : str, default="real"
+        Attention algebra; projections and the cached K/V layout are unchanged.
 
     Returns
     -------
@@ -295,7 +378,7 @@ def multi_head_attention_forward(
             attn_mask = attn_mask + key_padding_mask
 
     attn_output = sdpa_with_flattened_batch(
-        q, k, v, attn_mask, dropout_p, ssmax_layer=ssmax_layer
+        q, k, v, attn_mask, dropout_p, ssmax_layer=ssmax_layer, attention_variant=attention_variant
     )  # (..., nh, tgt_len, hs)
 
     # Reshape and project output

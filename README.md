@@ -328,6 +328,100 @@ Training supports classification (cross-entropy) and quantile regression (pinbal
 `--regression_method quantile`), and both the **AdamW** (default) and **Muon** (`--muon True`)
 optimizers. See `python -m tabicl.train --help` for the full set of options.
 
+For controlled attention experiments, `--icl_attention_variant dual` opts the ICL
+stage into the local ComplexAttention dual operator; the default is `real`.
+Make the ComplexAttention repository importable (for example through
+`PYTHONPATH`). This keeps fused projection parameters, QASSMax on the complete
+head, training-only K/V, and the original head-width attention scale. Column and
+row attention retain their existing implementation. The variant is stored in
+checkpoint configuration; resuming requires the same selection. Explicit
+`--only_load_model True` permits transferring weights between variants.
+
+Unmasked, zero-dropout CUDA FP16/BF16 attention on SM80+ uses the fused dual
+kernel when Triton is available. Other cases use the Torch dual implementation,
+which preserves the algebra but can require quadratic memory. The standard
+FP32 pretraining recipe is therefore not a fused-dual performance recipe: match
+the precision policy, initialization, saved prior tasks and optimization budget
+across variants when comparing training results. Dual attention has not yet
+been validated by a complete matched pretraining run.
+
+Use `--icl_attention_variant dual_fa3` or `--icl_attention_variant dual_fa4`
+to run the same packed dual attention with Dao's FlashAttention-3 or
+FlashAttention-4. These variants compute extra weighted sums of keys and
+key–value products with FlashAttention to recover the exact softmax tangent.
+The attention work grows with the width of each dual component. The variants
+preserve the full-head QASSMax scale, context-only K/V and checkpoint parameter
+shapes, and can be selected independently of the real heads' `--use_flash_attn3`
+setting. Install the selected upstream package in the TabICL environment. For
+the project's existing Linux x86-64 PyTorch/CUDA 12.6 environment, the FA3
+3.0.1 wheel includes both SM80 and SM90 kernels.
+
+```bash
+# FlashAttention-3 on the existing CUDA 12.6 environment
+python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cu126 flash-attn-3==3.0.1
+
+# FlashAttention-4
+python -m pip install flash-attn-4
+```
+
+On H100 either version supports training and inference. For A100 training, the
+upstream FA3 build needs its SM80 forward and backward kernels. FA4 release
+4.0.0b43 includes an SM80 forward kernel and requires SM90 or newer for backward.
+[FA3 build options](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/setup.py) · [FA4 release interface](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta43/flash_attn/cute/interface.py)
+
+For example, on a supported Hopper GPU, add
+`--icl_attention_variant dual_fa4 --amp True --dtype bfloat16 --dropout 0`
+to the TabICLv2 classifier or regression recipe.
+
+In Python, pass `icl_attention_variant="dual_fa4"` or `"dual_fa3"` to
+`TabICL`. These selections require unmasked attention, zero attention dropout
+and FP16 or BF16 execution. As with ordinary FlashAttention, low-precision
+outputs and gradients can differ from a dense FP32 reference. Unsupported inputs or unavailable installations
+raise an error. For training, the selected FlashAttention build must support
+both forward and backward on the target GPU.
+
+Three additional `--icl_attention_variant` presets are explicit research options:
+
+| Preset | Change |
+| --- | --- |
+| `dual_retrieval` | Each query selects pooled training-key blocks independently of other queries; the default budget is 512 keys in 128-key blocks. |
+| `dual_int8_kv` | Per-token symmetric int8 fake quantization of both K/V components, with straight-through training gradients. |
+| `dual_int8_tangent` | The same fake quantization on tangent Q/K/V components only. |
+
+Retrieval rounds its budget up to whole blocks and can exceed it by up to 127
+keys. The quantization presets dequantize back to floating point for attention;
+they do not provide int8 matrix multiplication or a compressed KV cache. All
+three retain the full training-context length for QASSMax and the same learned
+parameter shapes, but change the model's connectivity or numerics. They reject
+custom/padding masks and nonzero attention dropout. Evaluate them with separate
+matched pretraining and held-out accuracy measurements before using them in
+place of `dual`.
+
+The ComplexAttention-backed dual presets use the same `tf32x3` policy for FP32
+dot products inside the fused kernels. This leaves the attention variant as the intended difference;
+the standalone experimental APIs retain their own `ieee` default.
+
+For example, run a short matched pilot from fresh checkpoint directories using
+the same saved prior batches and TabICLv2 classifier architecture:
+
+```bash
+common=(--prior_dir /path/to/frozen-priors --load_prior_start 0 --delete_after_load False
+        --amp True --dtype bfloat16 --model_compile False --max_steps 1000
+        --batch_size 64 --micro_batch_size 4 --np_seed 42 --torch_seed 42
+        --col_nhead 8 --col_affine False --col_feature_group same
+        --col_target_aware True --col_ssmax True --row_rope_interleaved False
+        --icl_nhead 8 --icl_ssmax True --ssmax_type qassmax-mlp-elementwise
+        --zero_init False --use_flash_attn3 False)
+for variant in real dual dual_retrieval dual_int8_kv dual_int8_tangent; do
+    python -m tabicl.train "${common[@]}" --icl_attention_variant "$variant" \
+        --checkpoint_dir "/path/to/fresh-pilot/$variant"
+done
+```
+
+Generate the saved priors once with the intended task distribution and batch
+size, and keep them for every run. Extend the pilot to the same full training
+budget and multiple seeds before drawing quality conclusions.
+
 A note on the v2 training: the paper reports using cautious weight decay, which is
 available via `--use_cautious_wd`, but the released checkpoints were trained with it left `False`
 (it was not wired into Muon during the reference runs), so the v2 scripts keep it `False` to

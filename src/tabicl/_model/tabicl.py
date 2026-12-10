@@ -10,6 +10,7 @@ from .learning import ICLearning
 from .quantile_dist import QuantileToDistribution
 from .kv_cache import TabICLCache
 from .inference_config import InferenceConfig
+from .._attention_variants import ATTENTION_VARIANTS, AttentionVariant
 
 
 class TabICL(nn.Module):
@@ -148,6 +149,16 @@ class TabICL(nn.Module):
 
     recompute : bool, default=False
         If True, uses gradient checkpointing to save memory at the cost of additional computation.
+
+    icl_attention_variant : str, default="real"
+        Attention algebra in the ICL stage only. Dual attention splits each
+        projected head into equal primal/tangent halves after QASSMax, preserving
+        parameter shapes, training-only K/V and the original full-head scale.
+        The dual_fa3 and dual_fa4 variants use the selected FlashAttention version.
+        Other dual variants use the optional ComplexAttention package. Existing checkpoints
+        without this configuration field retain real attention. Experimental
+        presets dual_retrieval, dual_int8_kv and dual_int8_tangent change
+        connectivity or numerics and require separate quality evaluation.
     """
 
     def __init__(
@@ -198,9 +209,12 @@ class TabICL(nn.Module):
         bias_free_ln: bool = False,
         zero_init: bool = True,
         recompute: bool = False,
+        icl_attention_variant: AttentionVariant = "real",
     ):
         super().__init__()
         icl_dim = embed_dim * row_num_cls  # CLS tokens are concatenated for ICL
+        if icl_attention_variant not in ATTENTION_VARIANTS:
+            raise ValueError(f"Unknown ICL attention variant: {icl_attention_variant!r}")
 
         # Determine task type
         if max_classes == 0:  # Regression
@@ -230,6 +244,7 @@ class TabICL(nn.Module):
         self.icl_num_blocks = icl_num_blocks
         self.icl_nhead = icl_nhead
         self.icl_ssmax = icl_ssmax
+        self.icl_attention_variant = icl_attention_variant
         self.ff_factor = ff_factor
         self.dropout = dropout
         self.activation = activation
@@ -288,6 +303,7 @@ class TabICL(nn.Module):
             ssmax=icl_ssmax,
             zero_init=zero_init,
             recompute=recompute,
+            attention_variant=icl_attention_variant,
         )
 
         # KV cache for efficient inference

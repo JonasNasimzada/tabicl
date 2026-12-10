@@ -3,6 +3,7 @@
 import argparse
 
 from tabicl.prior.graph_lib._config import PriorConfig
+from tabicl._attention_variants import ATTENTION_VARIANTS
 
 
 def str2bool(value):
@@ -302,6 +303,14 @@ def build_parser():
     # ICL Config
     parser.add_argument("--icl_num_blocks", type=int, default=12, help="Number of transformer blocks in ICL predictor")
     parser.add_argument("--icl_nhead", type=int, default=4, help="Number of attention heads in ICL predictor")
+    parser.add_argument(
+        "--icl_attention_variant",
+        choices=ATTENTION_VARIANTS,
+        default="real",
+        help="ICL attention preset. dual_fa3 and dual_fa4 use the selected FlashAttention version. "
+        "Other dual variants use ComplexAttention. All dual variants require even head width. "
+        "Retrieval and int8 presets are model-changing experiments.",
+    )
     parser.add_argument(
         "--icl_ssmax",
         default=False,

@@ -89,6 +89,7 @@ class Encoder(nn.Module):
         ssmax: Union[bool, str] = False,
         zero_init: bool = True,
         recompute: bool = False,
+        attention_variant: str = "real",
     ):
         super().__init__()
 
@@ -107,6 +108,7 @@ class Encoder(nn.Module):
                     bias_free_ln=bias_free_ln,
                     ssmax=ssmax,
                     zero_init=zero_init,
+                    attention_variant=attention_variant,
                 )
                 for _ in range(num_blocks)
             ]

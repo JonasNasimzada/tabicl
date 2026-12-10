@@ -85,6 +85,7 @@ class ICLearning(nn.Module):
         ssmax: Union[bool, str] = False,
         zero_init: bool = True,
         recompute: bool = False,
+        attention_variant: str = "real",
     ):
         super().__init__()
 
@@ -103,6 +104,7 @@ class ICLearning(nn.Module):
             ssmax=ssmax,
             zero_init=zero_init,
             recompute=recompute,
+            attention_variant=attention_variant,
         )
         if self.norm_first:
             self.ln = nn.LayerNorm(d_model, bias=not bias_free_ln)

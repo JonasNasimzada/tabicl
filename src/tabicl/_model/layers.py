@@ -9,6 +9,7 @@ from .ssmax import create_ssmax_layer
 from .rope import RotaryEmbedding
 from .attention import multi_head_attention_forward
 from .kv_cache import KVCacheEntry, KVCache
+from .._attention_variants import ATTENTION_VARIANTS
 
 
 class ClassNode:
@@ -181,8 +182,20 @@ class MultiheadAttention(nn.MultiheadAttention):
            https://arxiv.org/abs/2501.19399
     """
 
-    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.0, ssmax: Union[bool, str] = False):
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        ssmax: Union[bool, str] = False,
+        attention_variant: str = "real",
+    ):
         super().__init__(embed_dim, num_heads, dropout, batch_first=True)
+        if attention_variant not in ATTENTION_VARIANTS:
+            raise ValueError(f"Unknown attention variant: {attention_variant!r}")
+        if attention_variant != "real" and self.head_dim % 2:
+            raise ValueError("dual attention requires an even head dimension")
+        self.attention_variant = attention_variant
         if isinstance(ssmax, bool):
             ssmax = "qassmax-mlp-elementwise" if ssmax else "none"
         self.ssmax_layer = create_ssmax_layer(ssmax_type=ssmax, num_heads=num_heads, embed_dim=embed_dim)
@@ -283,6 +296,7 @@ class MultiheadAttention(nn.MultiheadAttention):
             rope=rope,
             ssmax_layer=self.ssmax_layer,
             need_kv=need_kv,
+            attention_variant=self.attention_variant,
         )
 
 
@@ -341,6 +355,7 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
         bias_free_ln: bool = False,
         ssmax: Union[bool, str] = False,
         zero_init: bool = True,
+        attention_variant: str = "real",
     ):
         super().__init__(
             d_model, nhead, dim_feedforward, dropout, activation=activation, norm_first=norm_first, batch_first=True
@@ -350,7 +365,7 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
             self.norm2 = nn.LayerNorm(d_model, bias=False)
 
         del self.self_attn
-        self.attn = MultiheadAttention(d_model, nhead, dropout, ssmax)
+        self.attn = MultiheadAttention(d_model, nhead, dropout, ssmax, attention_variant)
         if zero_init:
             self.init_weights()
 
