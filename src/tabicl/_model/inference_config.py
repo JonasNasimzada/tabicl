@@ -20,6 +20,8 @@ class MgrConfig:
 
     **Batching:**
 
+    - ``auto_batch``: Use automatic memory sizing, offloading and batch splitting.
+      Set to False for a stage that fits in one batch on the execution device.
     - ``min_batch_size``: Minimum batch size to try before raising an error.
     - ``safety_factor``: Factor to multiply estimated batch size by for conservative
       memory usage.
@@ -73,6 +75,7 @@ class MgrConfig:
         "use_fa3",
         "verbose",
         # Batching
+        "auto_batch",
         "min_batch_size",
         "safety_factor",
         "unified_memory_safety_factor",
@@ -105,6 +108,7 @@ class MgrConfig:
         "use_fa3": {"expected_type": bool, "validator": None, "error_msg": "use_fa3 must be a boolean"},
         "verbose": {"expected_type": bool, "validator": None, "error_msg": "verbose must be a boolean"},
         # Batching
+        "auto_batch": {"expected_type": bool, "validator": None, "error_msg": "auto_batch must be a boolean"},
         "min_batch_size": {
             "expected_type": int,
             "validator": lambda x: x >= 1,
@@ -269,6 +273,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
+                auto_batch=True,
                 min_batch_size=1,
                 safety_factor=0.8,
                 unified_memory_safety_factor=0.5,
@@ -303,6 +308,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
+                auto_batch=True,
                 min_batch_size=1,
                 safety_factor=0.8,
                 unified_memory_safety_factor=0.5,
@@ -337,6 +343,7 @@ class InferenceConfig:
                 use_fa3=True,
                 verbose=False,
                 # Batching
+                auto_batch=True,
                 min_batch_size=1,
                 safety_factor=0.8,
                 unified_memory_safety_factor=0.5,

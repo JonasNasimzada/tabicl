@@ -683,6 +683,8 @@ class InferenceManager:
         # Async options
         use_async: bool = True,
         async_depth: int = 4,
+        *,
+        auto_batch: bool = True,
     ):
         """Configure inference parameters. Must be called before using InferenceManager.
 
@@ -691,6 +693,11 @@ class InferenceManager:
         min_batch_size : int, default=1
             Minimum batch size to try before raising an error. If OOM occurs even
             with this batch size, inference cannot proceed and an error is raised.
+
+        auto_batch : bool, default=True
+            Set to False when the entire stage fits on the execution device.
+            It runs once and returns the result there, skipping memory sizing,
+            automatic offloading and OOM retries. Requires GPU or automatic offload mode.
 
         safety_factor : float, default=0.8
             Factor (0-1) to multiply estimated batch size by for conservative memory
@@ -780,6 +787,10 @@ class InferenceManager:
             Maximum number of pending async copies before blocking. Higher values
             can improve throughput but increase memory usage for pinned buffers.
         """
+        offload_mode = self._normalize_offload(offload)
+        if not auto_batch and offload_mode in (OffloadMode.CPU, OffloadMode.DISK):
+            raise ValueError("CPU and disk offloading require auto_batch=True")
+        self.auto_batch = auto_batch
         self.min_batch_size = int(min_batch_size)
         self.safety_factor = float(safety_factor)
         self.unified_memory_safety_factor = float(unified_memory_safety_factor)
@@ -806,7 +817,7 @@ class InferenceManager:
         self.async_depth = max(1, int(async_depth))
 
         # Normalize offload mode
-        self.offload_mode = self._normalize_offload(offload)
+        self.offload_mode = offload_mode
 
         # Setup device
         self.exe_device = resolve_torch_device(device)
@@ -1339,7 +1350,8 @@ class InferenceManager:
 
         auto_batch : bool, default=True
             Whether to automatically split inputs into smaller batches based on
-            estimated safe batch size. If False, processes all inputs at once.
+            estimated safe batch size. Both this argument and the stage's
+            configured auto_batch setting must be True to enable splitting.
 
         output_repeat : int, default=1
             Memory estimation multiplier for the output tensor. Use values > 1 when
@@ -1369,7 +1381,7 @@ class InferenceManager:
             raise RuntimeError("InferenceManager must be configured before running inference. Call configure() first.")
 
         with self._cap_allocator_to_host_memory():
-            return self._call(forward_fn, inputs, auto_batch, output_repeat)
+            return self._call(forward_fn, inputs, self.auto_batch and auto_batch, output_repeat)
 
     def _call(
         self,

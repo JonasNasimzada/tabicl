@@ -17,6 +17,35 @@ import pytest
 import torch
 
 from tabicl._model.inference import AsyncCopyManager, DiskTensor, InferenceManager, OffloadMode, devices_match
+from tabicl._model.inference_config import InferenceConfig
+
+
+def test_stage_auto_batch_controls_single_batch_dispatch(monkeypatch):
+    config = InferenceConfig()
+    config.update_from_dict({"COL_CONFIG": {"device": "cpu", "use_amp": False, "auto_batch": False}})
+    assert config.ROW_CONFIG.auto_batch and config.ICL_CONFIG.auto_batch
+
+    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
+    dispatch = MagicMock(wraps=mgr._call)
+    monkeypatch.setattr(mgr, "_call", dispatch)
+    inputs = OrderedDict(input=torch.randn(2, 3, 4))
+
+    mgr.configure(**config.COL_CONFIG)
+    torch.testing.assert_close(mgr(torch.neg, inputs), -inputs["input"])
+    assert dispatch.call_args.args[2] is False
+
+    mgr.configure(device="cpu", use_amp=False)
+    mgr(torch.neg, inputs)
+    assert dispatch.call_args.args[2] is True
+    mgr(torch.neg, inputs, auto_batch=False)
+    assert dispatch.call_args.args[2] is False
+
+
+@pytest.mark.parametrize("offload", [True, "cpu", "disk"])
+def test_single_batch_rejects_explicit_offloading(offload):
+    mgr = InferenceManager(enc_name="tf_col", out_dim=4)
+    with pytest.raises(ValueError, match="require auto_batch=True"):
+        mgr.configure(device="cpu", auto_batch=False, offload=offload)
 
 
 @pytest.mark.parametrize(
